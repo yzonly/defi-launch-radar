@@ -283,7 +283,7 @@
         '<div class="valgrid"><div class="mini"><div class="k">At risk</div><div class="v">' + money(e.atRisk) + '</div></div><div class="mini"><div class="k">Fees, ' + S.horizon + ' wk</div><div class="v">' + money(e.fees) + '</div></div><div class="mini"><div class="k">Modelled drop</div><div class="v">' + money(e.drop) + '</div></div><div class="mini"><div class="k">Net of fees</div><div class="v ' + (e.net >= 0 ? 'up' : 'down') + '">' + (e.net >= 0 ? '+' : '') + money(e.net) + '</div></div><div class="mini"><div class="k">Hands-on</div><div class="v">' + hoursFor(S.horizon).toFixed(0) + ' h</div></div><div class="mini"><div class="k">Net / hour</div><div class="v ' + (e.per >= 0 ? 'up' : 'down') + '">' + (e.per >= 0 ? '+' : '') + '$' + e.per.toFixed(1) + '</div></div></div>' +
         '<p class="note mt8">' + (e.verdict === 'FARM' ? 'At ' + money(S.deposit) + ' and ' + pct0(S.share) + ' the modelled drop is ' + money(e.drop) + ' before ' + money(e.fees) + ' of fees, clearing the bar. Odds come from ' + r.peer_tokens + ' of ' + r.peers + ' peers, not a promise.' : e.verdict === 'MARGINAL' ? 'The net is ' + money(e.net) + ': positive, but under $150 and $8 an hour. Farm only if the position yields while it waits.' : 'The net is ' + money(e.net) + ' at this size, so fees and time are not covered. Skip, or raise the drop share and size.') + ' Drop pool = ' + (POOL * 100).toFixed(2) + '% of implied value, a stated assumption.</p></div>') + '</div>' +
       '<div style="margin-top:12px">' + panel('How the figure is made', 'each variable and its contribution in log10', '<div class="tbl-wrap" style="max-height:none"><table class="decomp"><thead><tr><th>Variable</th><th>Input</th><th class="num">Coef</th><th class="num">Contribution</th><th class="num">Factor</th></tr></thead><tbody>' + terms + '<tr class="total"><td>Fitted launch value</td><td></td><td></td><td class="num">' + sgn(d.total, 3) + '</td><td class="num">' + usd(d.fitted) + '</td></tr></tbody></table></div>') + '</div>' +
-      '<div style="margin-top:12px">' + panel('Farm plan - 10 steps', done.length + ' of 10 done - saved on this device', '<div class="dsec"><ol class="steps">' + stepsHTML(r, done) + '</ol></div>') + '</div>' +
+      '<div style="margin-top:12px">' + panel('Farm plan - 10 steps', '<span id="planDone">' + done.length + ' of 10 done</span> - saved here', '<div class="dsec"><ol class="steps">' + stepsHTML(r, done) + '</ol></div>') + '</div>' +
       '<div style="margin-top:12px">' + panel('Nearest priced peers', 'same category, closest TVL', '<div class="tbl-wrap" style="max-height:none"><table><thead><tr><th>Token</th><th>Category</th><th class="num">TVL</th><th class="num">Market cap</th><th class="num">Cap / TVL</th><th class="num">Cap + held-out model</th></tr></thead><tbody>' + peersHTML(r) + '</tbody></table></div>') + '</div>' + footHTML();
   }
 
@@ -386,7 +386,8 @@
       if (ev.target.checked && at < 0) arr.push(i);
       if (!ev.target.checked && at >= 0) arr.splice(at, 1);
       saveDone(slug, arr);
-      var li = ev.target.closest('.step');
+      var li = ev.target.closest('.step'), pd = $('planDone');
+      if (pd) pd.textContent = arr.length + ' of 10 done';
       if (li) { li.className = 'step' + (ev.target.checked ? ' done' : ''); var s = li.querySelector('.st'); if (s) s.textContent = ev.target.checked ? 'DONE' : 'PENDING'; }
     }
   });
