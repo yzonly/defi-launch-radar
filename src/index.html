@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeFi Launch Radar - pre-token protocols ranked by a fitted value</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap topbar">
+    <div class="brand">
+      <span class="mark" aria-hidden="true"></span>
+      <span class="wordmark">DEFI <b>LAUNCH RADAR</b></span>
+    </div>
+    <nav class="nav" aria-label="Views">
+      <button type="button" data-nav="over">Overview</button>
+      <button type="button" data-nav="board">Board</button>
+      <button type="button" data-nav="calc">Calculator</button>
+    </nav>
+    <div class="snap">
+      <b id="snap-date">-</b>
+      <span id="snap-model">-</span>
+    </div>
+  </div>
+</header>
+<main id="app" class="wrap" tabindex="-1"></main>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
