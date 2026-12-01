@@ -1,10 +1,14 @@
 // DeFi Launch Radar: a sealed snapshot in, a ranked board and a static dashboard out.
 //
-// Reads the snapshot (--input <file|dir>, /input by default), fits the log-value ridge model in
-// lib/model.ts on the snapshot's own 128 priced token-bearing protocols, validates it held-out
-// twice, ranks the 40 watchlist protocols and the 186 early pre-token protocols below the floor,
-// writes board.json and the dashboard's data.js, copies dashboard/ and screenshots/ into the
-// output and writes dossier.json with the vendored make.fun library.
+// Reads the snapshot (--input <file|dir>, /input by default), fits the family ridge value model
+// and the ridge logistic launch model in lib/model.ts on the snapshot's own records, validates
+// both held-out, ranks the 40 watchlist protocols and the 186 early pre-token protocols below the
+// floor, writes board.json and the dashboard's data.js, copies dashboard/ and screenshots/ into
+// the output and writes dossier.json with the vendored make.fun library.
+//
+// The model runs twice in memory and the two boards are compared byte for byte; that result is
+// one of the integrity checks the overview prints, beside watchlist coverage, board ordering,
+// the dossier's text size and the protocol accounting.
 //
 // Standard library only, no network, no clock, no randomness: two runs write the same bytes.
 //
@@ -20,6 +24,7 @@ const here = fileURLToPath(new URL('.', import.meta.url));
 
 /** The scorer's text cap shapes the dossier's bytes; the other caps only refuse. */
 const TEXT_MAX_BYTES = 65_536;
+const TEXT_TARGET_BYTES = 52_000;
 const SCREENSHOT_CAPS = { max: 4, max_bytes: 524_288 };
 const IMAGE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
 
@@ -40,16 +45,23 @@ if (!existsSync(inputFile)) {
 const outDir = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
 const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
-const { board, radar, state } = buildRadar(snapshot);
+const first = buildRadar(snapshot);
+const second = buildRadar(snapshot);
+const { board, radar, state } = first;
 const issue = boardIssue(board, snapshot);
 if (issue !== null) {
   process.stderr.write(`launch radar: the model wrote a board the gate refuses: ${issue}\n`);
   process.exit(1);
 }
 
+const twoRunsMatch =
+  JSON.stringify({ board: first.board, radar: first.radar }) === JSON.stringify({ board: second.board, radar: second.radar });
+const runsCheck = radar.checks.find((c) => c.key === 'runs')!;
+runsCheck.ok = twoRunsMatch;
+runsCheck.value = twoRunsMatch ? 'byte-identical' : 'diverged';
+
 mkdirSync(outDir, { recursive: true });
 writeFileSync(join(outDir, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
-writeFileSync(join(outDir, 'data.js'), dataScript(radar));
 
 /** Copy one directory's regular files into `to`, skipping dot names. */
 function copyFiles(from: string, to: string): string[] {
@@ -83,18 +95,28 @@ for (const name of shots) {
   }
 }
 
-// The dossier is written last: the scorer rebuilds it from this output and compares bytes.
-writeFileSync(
-  join(outDir, 'dossier.json'),
-  buildDossier(outDir, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }),
-);
+// data.js is not one of the dashboard's text files, so the dossier can be measured first.
+const dossier = buildDossier(outDir, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } });
+const dossierTextBytes = Buffer.byteLength((JSON.parse(Buffer.from(dossier).toString('utf8')) as { text: string }).text, 'utf8');
+const dossierCheck = radar.checks.find((c) => c.key === 'dossier')!;
+dossierCheck.ok = dossierTextBytes <= TEXT_TARGET_BYTES;
+dossierCheck.value = `${(dossierTextBytes / 1000).toFixed(1)} KB`;
 
-const rounds = state.doc.validation.map((r) => `${r.round} R2 ${r.r2.toFixed(3)}, median |log10 err| ${r.median_abs_log_error.toFixed(3)}`).join('; ');
+writeFileSync(join(outDir, 'data.js'), dataScript(radar));
+// The dossier is written last: the scorer rebuilds it from this output and compares bytes.
+writeFileSync(join(outDir, 'dossier.json'), dossier);
+
+const rounds = state.doc.validation
+  .map((r) => `${r.round} R2 ${r.r2.toFixed(3)} (SSE ${r.r2_sse.toFixed(3)}), median |log10 err| ${r.median_abs_log_error.toFixed(3)}`)
+  .join('; ');
+const ev = state.doc.evidence;
 const top = radar.rows[0]!;
 process.stdout.write(
   `launch radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows (${radar.early_size} early, ${radar.live_size} priced comps)\n` +
     `launch radar: ${state.doc.version}, ${state.doc.n_train} priced protocols, ${state.doc.coeffs.length} coefficients, held-out ${rounds}\n` +
-    `launch radar: evidence LOO ${state.doc.evidence.full_loo.toFixed(3)}, walk-forward ${state.doc.evidence.full_wf.toFixed(3)}, Brier ${state.doc.evidence.brier_model.toFixed(3)} vs base ${state.doc.evidence.brier_base.toFixed(3)}\n` +
+    `launch radar: evidence LOO ${ev.full_loo.toFixed(3)}, walk-forward ${ev.full_wf.toFixed(3)}, Brier ${ev.brier_model.toFixed(3)} vs base ${ev.brier_base.toFixed(3)} (peer share ${ev.brier_peer.toFixed(3)})\n` +
+    `launch radar: interval P10-P90 covers ${(ev.harden_round1 * 100).toFixed(1)}% / ${(ev.harden_round2 * 100).toFixed(1)}% held-out, nominal 80%, pooled ${(ev.honesty * 100).toFixed(1)}%\n` +
+    `launch radar: integrity watchlist ${radar.checks[0]!.value}, runs ${runsCheck.value}, dossier ${dossierCheck.value}, accounted ${radar.checks[4]!.value}\n` +
     `launch radar: rank 1 ${top.name} ${top.implied_value_usd} USD, top farm net ${Math.max(...radar.rows.map((r) => r.net))} USD\n` +
-    `launch radar: wrote board.json, data.js, dashboard/ (${dashboard.length} files), screenshots/ (${shots.length} images) and dossier.json\n`,
+    `launch radar: wrote board.json, data.js, dashboard/ (${dashboard.length} files), screenshots/ (${shots.length} images) and dossier.json (text ${dossierTextBytes} bytes)\n`,
 );

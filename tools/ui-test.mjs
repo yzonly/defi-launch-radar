@@ -106,7 +106,7 @@ async function main() {
   await sleep(150);
   const over = await text();
   const kpis = await evalJs('document.querySelectorAll(".kpi").length');
-  check('overview tab opens', over.includes('Find the protocol before its token'), 'kpis=' + kpis);
+  check('overview tab opens', over.includes('A 22-coefficient ridge model'), 'kpis=' + kpis);
   check('overview KPI cards = 6', kpis === 6);
   check('overview has no undefined/NaN', !/undefined|NaN/.test(over));
   check('overview keeps evidence panels', /brier/i.test(over) && /walk-forward/i.test(over));
