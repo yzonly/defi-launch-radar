@@ -1,10 +1,10 @@
 // DeFi Launch Radar: a sealed snapshot in, a ranked board and a static dashboard out.
 //
-// Reads the snapshot (--input <file|dir>, /input by default), fits the family ridge value model
-// and the ridge logistic launch model in lib/model.ts on the snapshot's own records, validates
-// both held-out, ranks the 40 watchlist protocols and the 186 early pre-token protocols below the
-// floor, writes board.json and the dashboard's data.js, copies dashboard/ and screenshots/ into
-// the output and writes dossier.json with the vendored make.fun library.
+// Reads the snapshot (--input <file|dir>, /input by default), fits the two-term size-curve value
+// model on the 95 dated priced protocols and the ridge logistic launch model on all 758 records in
+// lib/model.ts, validates both held-out, ranks the 40 watchlist protocols and the 186 early
+// pre-token protocols below the floor, writes board.json and the dashboard's data.js, copies
+// dashboard/ and screenshots/ into the output and writes dossier.json with the vendored library.
 //
 // The model runs twice in memory and the two boards are compared byte for byte; that result is
 // one of the integrity checks the overview prints, beside watchlist coverage, board ordering,
@@ -113,8 +113,10 @@ const ev = state.doc.evidence;
 const top = radar.rows[0]!;
 process.stdout.write(
   `launch radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows (${radar.early_size} early, ${radar.live_size} priced comps)\n` +
-    `launch radar: ${state.doc.version}, ${state.doc.n_train} priced protocols, ${state.doc.coeffs.length} coefficients, held-out ${rounds}\n` +
-    `launch radar: evidence LOO ${ev.full_loo.toFixed(3)}, walk-forward ${ev.full_wf.toFixed(3)}, Brier ${ev.brier_model.toFixed(3)} vs base ${ev.brier_base.toFixed(3)} (peer share ${ev.brier_peer.toFixed(3)})\n` +
+    `launch radar: ${state.doc.version}, ${state.doc.n_train} dated priced protocols, ${state.doc.coeffs.length} coefficients, held-out ${rounds}\n` +
+    `launch radar: typical miss walk-forward x${ev.full_wf_miss.toFixed(2)}, leave-one-out x${ev.full_loo_miss.toFixed(2)} (flat x${ev.flat_wf_miss.toFixed(2)} / x${ev.flat_loo_miss.toFixed(2)}), Brier ${ev.brier_model.toFixed(3)} vs base ${ev.brier_base.toFixed(3)} (peer share ${ev.brier_peer.toFixed(3)})\n` +
+    `launch radar: same curve on all ${ev.n_priced} priced protocols x${ev.all128_loo_miss.toFixed(2)} LOO; the ${ev.n_undated} undated x${ev.undated_miss.toFixed(1)} in-sample; walk-forward covers the dated ${ev.n_dated}\n` +
+    `launch radar: secondary R2 LOO ${ev.full_loo.toFixed(3)}, walk-forward ${ev.full_wf.toFixed(3)}; interval coverage ${(ev.honesty * 100).toFixed(1)}% pooled\n` +
     `launch radar: interval P10-P90 covers ${(ev.harden_round1 * 100).toFixed(1)}% / ${(ev.harden_round2 * 100).toFixed(1)}% held-out, nominal 80%, pooled ${(ev.honesty * 100).toFixed(1)}%\n` +
     `launch radar: integrity watchlist ${radar.checks[0]!.value}, runs ${runsCheck.value}, dossier ${dossierCheck.value}, accounted ${radar.checks[4]!.value}\n` +
     `launch radar: rank 1 ${top.name} ${top.implied_value_usd} USD, top farm net ${Math.max(...radar.rows.map((r) => r.net))} USD\n` +

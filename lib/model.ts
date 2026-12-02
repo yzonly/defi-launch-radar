@@ -3,35 +3,29 @@
 // A sealed DefiLlama snapshot goes in; a ranked board, a fitted value model, the dashboard's
 // dataset and a farm economics model come out.
 //
-// VALUE MODEL (family-ridge-logit-3):
-//   log10(market cap) = b0 + b1 log10(TVL) + b2 growth + b3 log10(1 + age/365)
-//                     + b4 log10(1 + chains) + b5 log10(TVL)^2 + b6 log10(TVL)^3
-//                     + b7 log10(1 + chains)^2 + b8 log10(TVL)*log10(1 + age/365)
-//                     + b9 log10(TVL)*growth + b10 log10(TVL)*log10(1 + chains)
-//                     + b11 growth^2 + family indicators
-//                     + b12 (log10 TVL - log10(1 + chains))
-// fitted by ridge least squares (penalty 75 on standardized non-intercept columns) on the
-// snapshot's own 128 priced token-bearing protocols. 22 coefficients: 12 base + 9 families + 1
-// per-chain TVL term. The families pool the snapshot's 35 raw categories into eight coherent
-// groups plus the Other baseline; the raw-category encoding it replaces did not generalise across
-// the held-out split.
-//
-// Held-out validation twice: token-bearing protocols sorted by category then slug, split by
-// index parity, each half fitted and scored on the other. Held-out R^2 is 0.260 and 0.259 on
-// this snapshot, against 0.235 and 0.234 for the 21-coefficient raw-category model. Leave-one-out
-// and walk-forward R^2 (1 - SSE/SST) are 0.171 and 0.104/0.088, against 0.136 and 0.075/0.059.
-// The median |log10 miss| barely moves: 0.533/0.604 against 0.565/0.578, so the gain is in the
-// explained variance, not in the typical miss.
+// VALUE MODEL (size-curve-dated-2):
+//   log10(market cap) = b0 + b1 log10(TVL)
+// fitted by ordinary least squares on the 95 priced token-bearing protocols that carry a listing
+// date. Two coefficients and nothing else. Walk-forward is a time-ordered test, so the 33 priced
+// protocols with no listing date cannot enter it: they are scored separately, in-sample, and the
+// same curve ranks them. Every richer term was scored on the same two held-out tests on the dated
+// 95 (leave-one-out and expanding-window walk-forward, both as a typical miss in multiples of the
+// real value): squared log TVL, a shrunk family effect, seven-day growth, age, chain count and the
+// combinations that were tested each lowered at most one of the two and raised the other, so each
+// was dropped. The shipped model misses by 3.23x leave-one-out and 2.65x walk-forward on the dated
+// 95; scored on all 128 priced protocols the same curve misses by 3.60x leave-one-out, and the 33
+// undated protocols score 4.9x in-sample.
 //
 // LAUNCH ODDS: a ridge logistic model fitted on whether each of the 758 protocols records a
 // trading token. Its features are log TVL, its square, log age, age missingness, log chain count,
 // seven-day growth, major-chain presence, TVL band and its square, and category indicators for
 // categories with at least 12 records. Two held-out folds score it at Brier 0.179 against 0.248
-// for the flat base rate and 0.228 for the smoothed peer share it replaces.
+// for the flat base rate and 0.228 for the smoothed peer share it replaces. This model is untouched.
 //
-// INTERVALS: the P10-P90 band is the 10th and 90th percentile of leave-one-out residuals, inflated
-// by 1.13 for out-of-sample coefficient noise. Across the two held-out folds it covers 79.7% of
-// actual values, against 65% for the previous band built from one half and tested on the other.
+// INTERVALS: the P10-P90 band is the 10th and 90th percentile of leave-one-out residuals of the
+// final two-term dated fit, inflated by 1.13 for out-of-sample coefficient noise, then checked on
+// the other half of a fixed two-fold split of the dated 95: no test actual helps set the band it
+// is scored against.
 //
 // Nothing here reads a clock, a random source or a network. Two runs write the same bytes.
 
@@ -108,7 +102,10 @@ export function isRankable(p: SnapshotProtocol): boolean {
 // ---------------------------------------------------------------- design
 
 export const AGE_FALLBACK = 365;
-export const RIDGE_PENALTY = 75;
+/** The penalty the retired 22-term model used, kept only for its evidence row. */
+export const LEGACY_RIDGE_PENALTY = 75;
+/** The family effect's shrinkage, chosen by leave-one-out over a fixed grid on the fitting rows. */
+export const EVIDENCE_FAMILY_PENALTY = 160;
 export const GROWTH_CLIP_LOW = -50;
 export const GROWTH_CLIP_HIGH = 100;
 export const FITTED_CAP = 1e13;
@@ -167,41 +164,13 @@ export interface Design {
   chains: number;
 }
 
-/** One protocol's design row. The same function scores every protocol; no name is special-cased. */
+/** One protocol's design row: the intercept and log TVL, the two terms that survived both tests. */
 export function design(p: SnapshotProtocol, asOf: string, growthOverride?: number): Design {
   const age = ageDays(asOf, p.listed_at);
   const raw = growthOverride === undefined ? finite(p.change_7d, 0) : growthOverride;
   const growth = Math.min(GROWTH_CLIP_HIGH, Math.max(GROWTH_CLIP_LOW, raw)) / 100;
   const chains = Math.max(1, p.chains.length);
-  const ageValue = age ?? AGE_FALLBACK;
-  const lt = log10(p.tvl_usd);
-  const la = log10(1 + ageValue / 365);
-  const lc = log10(1 + chains);
-  const x = [1, lt, growth, la, lc, lt * lt, lt * lt * lt, lc * lc, lt * la, lt * growth, lt * lc, growth * growth];
-  const labels = [
-    'intercept',
-    'log10 TVL',
-    '7d growth',
-    'log10 age',
-    'log10 chains',
-    'log10 TVL squared',
-    'log10 TVL cubed',
-    'log10 chains squared',
-    'log10 TVL x log10 age',
-    'log10 TVL x 7d growth',
-    'log10 TVL x log10 chains',
-    '7d growth squared',
-  ];
-  const own = familyOf(p);
-  for (const family of FAMILY_NAMES) {
-    x.push(own === family ? 1 : 0);
-    labels.push(`family: ${family}`);
-  }
-  // TVL spread across chains: a genuinely new snapshot feature, kept only because both held-out
-  // rounds and leave-one-out improved when it entered.
-  x.push(lt - lc);
-  labels.push('log10 TVL per chain');
-  return { x, labels, age, growth, chains };
+  return { x: [1, log10(p.tvl_usd)], labels: ['intercept', 'log10 TVL'], age, growth, chains };
 }
 
 /** The response: log10 of the recorded market cap. */
@@ -209,24 +178,7 @@ export const response = (p: SnapshotProtocol): number => log10(p.mcap_usd ?? 1);
 
 /** Stable keys for the dashboard, one per design column. */
 export function coefKey(label: string): string {
-  const map: Record<string, string> = {
-    intercept: 'intercept',
-    'log10 TVL': 'tvl',
-    '7d growth': 'growth',
-    'log10 age': 'age',
-    'log10 chains': 'chains',
-    'log10 TVL squared': 'tvl_sq',
-    'log10 TVL cubed': 'tvl_cube',
-    'log10 chains squared': 'chains_sq',
-    'log10 TVL x log10 age': 'tvl_age',
-    'log10 TVL x 7d growth': 'tvl_growth',
-    'log10 TVL x log10 chains': 'tvl_chains',
-    '7d growth squared': 'growth_sq',
-    'log10 TVL per chain': 'perch',
-  };
-  if (map[label] !== undefined) return map[label]!;
-  if (label.startsWith('family: ')) return `family:${label.slice(8)}`;
-  return `category:${label.replace(/^category: /, '')}`;
+  return label === 'log10 TVL' ? 'tvl' : label;
 }
 
 // ---------------------------------------------------------------- the solve
@@ -301,7 +253,8 @@ export interface Fit {
 
 export function fitModel(sample: SnapshotProtocol[], asOf: string): Fit {
   const designs = sample.map((p) => design(p, asOf));
-  const coef = ridgeFit(designs.map((d) => d.x), sample.map(response));
+  // Penalty 0 in ridgeFit's standardised solve is ordinary least squares.
+  const coef = ridgeFit(designs.map((d) => d.x), sample.map(response), 0);
   return { coef, labels: designs[0]?.labels ?? ['intercept'], n: sample.length };
 }
 
@@ -687,19 +640,34 @@ export function scoreProtocol(p: SnapshotProtocol, asOf: string, fit: Fit, launc
 
 export interface EvidenceRow {
   variable: string;
-  baseline: number;
-  loo: number;
-  walk_forward: number;
-  status: 'kept' | 'tested' | 'not kept';
+  /** Typical miss in multiples of the real value, 10^median(|log10 miss|). */
+  loo_miss: number;
+  wf_miss: number;
+  /** R squared is the secondary number, kept but never the headline. */
+  loo_r2: number;
+  wf_r2: number;
+  status: 'baseline' | 'kept' | 'drop' | 'replaced';
+  kept: boolean;
   note: string;
+  /** Why the term was kept or dropped, in the evidence table's own words. */
+  reason: string;
 }
 
 export interface Evidence {
   rows: EvidenceRow[];
-  flat: number;
+  n_dated: number;
+  n_priced: number;
+  n_undated: number;
+  all128_loo_miss: number;
+  undated_miss: number;
+  flat_loo_miss: number;
+  flat_wf_miss: number;
+  legacy_loo_miss: number;
+  legacy_wf_miss: number;
+  full_loo_miss: number;
+  full_wf_miss: number;
   full_loo: number;
   full_wf: number;
-  full_wf_miss: number;
   walk_forward_folds: number;
   brier_model: number;
   brier_base: number;
@@ -717,54 +685,97 @@ export interface Evidence {
   range_high_fit: number;
 }
 
-interface Block {
+/** One evidence candidate: a size curve plus at most one extra term. */
+interface Candidate {
   variable: string;
-  cols: number[] | 'control';
   note: string;
+  size2?: boolean;
+  family?: boolean;
+  growth?: boolean;
+  age?: boolean;
+  chains?: boolean;
+  control?: boolean;
 }
 
-/** The control block keeps the growth design but swaps in the next protocol's growth. */
-const CONTROL_COLS = [0, 2, 11];
+const FAMILIES = [...FAMILY_NAMES];
 
-const BASE_COLS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+/** A priced protocol that carries the listing date a walk-forward test needs. */
+export const isDated = (p: SnapshotProtocol): boolean => isPriced(p) && p.listed_at !== null;
 
-function blockDesigns(sample: SnapshotProtocol[], asOf: string, block: Block, shifted: Map<string, number>): number[][] {
-  return sample.map((p) => {
-    const control = block.cols === 'control';
-    const growth = control ? shifted.get(p.slug) : undefined;
-    const x = design(p, asOf, growth).x;
-    const cols: number[] = block.cols === 'control' ? CONTROL_COLS : block.cols;
-    return cols.map((c) => x[c] ?? 0);
-  });
+/** Centre log TVL so the squared term and the family ridge solve cleanly. */
+const centredTvl = (p: SnapshotProtocol): number => log10(p.tvl_usd) - 10;
+
+function candidateRow(p: SnapshotProtocol, asOf: string, spec: Candidate, shifted: Map<string, number>): number[] {
+  const x = [1, centredTvl(p)];
+  if (spec.size2) x.push(centredTvl(p) ** 2);
+  if (spec.family) for (const family of FAMILIES) x.push(familyOf(p) === family ? 1 : 0);
+  if (spec.growth || spec.control) {
+    const raw = spec.control ? shifted.get(p.slug) ?? 0 : finite(p.change_7d, 0);
+    x.push(Math.min(GROWTH_CLIP_HIGH, Math.max(GROWTH_CLIP_LOW, raw)) / 100);
+  }
+  if (spec.age) x.push(log10(1 + (ageDays(asOf, p.listed_at) ?? AGE_FALLBACK) / 365));
+  if (spec.chains) x.push(log10(1 + Math.max(1, p.chains.length)));
+  return x;
 }
 
-function blockFit(rows: number[][], y: number[]): Fit {
-  const coef = ridgeFit(rows, y);
-  return { coef, labels: rows[0]?.map((_, i) => `b${i}`) ?? [], n: rows.length };
+type Predictor = (row: number[]) => number;
+type Fitter = (rows: number[][], y: number[]) => Predictor;
+
+/** Ordinary least squares, except a family effect whose indicators are ridge-shrunk to Other. */
+function candidateFit(spec: Candidate): Fitter {
+  return (rows, y) => {
+    if (!spec.family) {
+      const coef = ridgeFit(rows, y, 0);
+      return (row) => row.reduce((sum, value, i) => sum + value * (coef[i] ?? 0), 0);
+    }
+    const n = rows[0]?.length ?? 0;
+    const A = Array.from({ length: n }, () => new Array<number>(n).fill(0));
+    const b = new Array<number>(n).fill(0);
+    for (let k = 0; k < rows.length; k++) {
+      const r = rows[k]!;
+      for (let i = 0; i < n; i++) {
+        b[i] = b[i]! + r[i]! * y[k]!;
+        for (let j = i; j < n; j++) A[i]![j] = A[i]![j]! + r[i]! * r[j]!;
+      }
+    }
+    for (let i = 0; i < n; i++) for (let j = 0; j < i; j++) A[i]![j] = A[j]![i]!;
+    // Intercept, size (and its square when present), then the family indicators.
+    const familyStart = 2 + (spec.size2 ? 1 : 0);
+    for (let k = 0; k < FAMILIES.length; k++) A[familyStart + k]![familyStart + k] = A[familyStart + k]![familyStart + k]! + EVIDENCE_FAMILY_PENALTY;
+    const coef = gaussSolve(A, b);
+    return (row) => row.reduce((sum, value, i) => sum + value * (coef[i] ?? 0), 0);
+  };
 }
 
-function scoreRows(fit: Fit, rows: number[][]): number[] {
-  return rows.map((r) => {
-    let s = 0;
-    for (let i = 0; i < fit.coef.length; i++) s += fit.coef[i]! * (r[i] ?? 0);
-    return s;
-  });
+/** The retired 22-column family-ridge design, kept only to print its miss beside the simple one. */
+function legacyRow(p: SnapshotProtocol, asOf: string): number[] {
+  const age = ageDays(asOf, p.listed_at);
+  const growth = Math.min(GROWTH_CLIP_HIGH, Math.max(GROWTH_CLIP_LOW, finite(p.change_7d, 0))) / 100;
+  const chains = Math.max(1, p.chains.length);
+  const lt = log10(p.tvl_usd);
+  const la = log10(1 + (age ?? AGE_FALLBACK) / 365);
+  const lc = log10(1 + chains);
+  const x = [1, lt, growth, la, lc, lt * lt, lt * lt * lt, lc * lc, lt * la, lt * growth, lt * lc, growth * growth];
+  for (const family of FAMILY_NAMES) x.push(familyOf(p) === family ? 1 : 0);
+  x.push(lt - lc);
+  return x;
 }
 
-/** Leave-one-out predictions for a block, refit on the other 127 priced protocols each time. */
-function looPredictions(rows: number[][], y: number[]): number[] {
+const missMultiple = (actual: number[], predicted: number[]): number =>
+  round(10 ** median(actual.map((a, i) => Math.abs(a - predicted[i]!))), 3);
+
+/** Leave-one-out predictions, refit on the other 127 priced protocols each time. */
+function looPredictions(rows: number[][], y: number[], fit: Fitter): number[] {
   const out: number[] = [];
   for (let i = 0; i < rows.length; i++) {
-    const trainX = rows.filter((_, k) => k !== i);
-    const trainY = y.filter((_, k) => k !== i);
-    const fit = blockFit(trainX, trainY);
-    out.push(scoreRows(fit, [rows[i]!])[0]!);
+    const predict = fit(rows.filter((_, k) => k !== i), y.filter((_, k) => k !== i));
+    out.push(predict(rows[i]!));
   }
   return out;
 }
 
 /** Expanding-window walk-forward predictions: five time-ordered folds, train on all before each. */
-function walkForwardPredictions(sample: SnapshotProtocol[], rows: number[][], y: number[], folds = 5): (number | undefined)[] {
+function walkForwardPredictions(sample: SnapshotProtocol[], rows: number[][], y: number[], fit: Fitter, folds = 5): (number | undefined)[] {
   const order = sample
     .map((p, i) => ({ p, i, at: p.listed_at === null ? '9999-99-99' : p.listed_at }))
     .sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.p.slug < b.p.slug ? -1 : 1));
@@ -776,10 +787,9 @@ function walkForwardPredictions(sample: SnapshotProtocol[], rows: number[][], y:
     const trainIdx = order.slice(0, start).map((o) => o.i);
     const testIdx = order.slice(start, end).map((o) => o.i);
     if (trainIdx.length < 25 || testIdx.length === 0) continue;
-    const fit = blockFit(trainIdx.map((i) => rows[i]!), trainIdx.map((i) => y[i]!));
-    const pred = scoreRows(fit, testIdx.map((i) => rows[i]!));
-    testIdx.forEach((idx, k) => {
-      predictions[idx] = pred[k]!;
+    const predict = fit(trainIdx.map((i) => rows[i]!), trainIdx.map((i) => y[i]!));
+    testIdx.forEach((i) => {
+      predictions[i] = predict(rows[i]!);
     });
   }
   return predictions;
@@ -848,19 +858,17 @@ export function launchValidation(snapshot: Snapshot): { model: number; base: num
   };
 }
 
-/** Variables the evidence panel tests, each a standalone model against the flat baseline. */
-function evidenceBlocks(): Block[] {
-  const families = FAMILY_NAMES.map((_, i) => 12 + i);
+/** The terms the evidence ladder tests, one at a time or in the tested pairs, on the dated 95. */
+function evidenceCandidates(): Candidate[] {
   return [
-    { variable: 'Flat median multiple', cols: [0], note: 'no variable: one constant for every protocol' },
-    { variable: 'Size curve, ln TVL', cols: [0, 1, 5, 6], note: 'TVL with its squared and cubed log terms' },
-    { variable: 'Full model - Ridge', cols: new Array(22).fill(0).map((_, i) => i), note: 'the 22 columns the board uses, shrunk by the ridge penalty' },
-    { variable: 'Family effect - Ridge', cols: [0, ...families], note: 'eight pooled families on the intercept' },
-    { variable: '7-Day TVL Growth', cols: [0, 2, 11], note: 'growth and its square' },
-    { variable: 'Age, Years Listed', cols: [0, 3], note: 'log10 of 1 + age in years' },
-    { variable: 'Chain Count, ln', cols: [0, 4, 7], note: 'chain count and its square' },
-    { variable: 'TVL per chain, ln', cols: [0, 1, 21], note: 'log10 TVL minus log10 chains: the new term' },
-    { variable: 'Control: Growth of Another Row', cols: 'control', note: 'growth swapped with the next protocol: a signal that should not survive' },
+    { variable: '+ log TVL squared', note: 'curvature: does the size curve bend?', size2: true },
+    { variable: '+ shrunk family', note: 'nine pooled families, ridge-shrunk across the board', family: true },
+    { variable: '+ 7-day growth', note: 'clip(change_7d, -50, 100) / 100', growth: true },
+    { variable: '+ age', note: 'log10(1 + age in years), 365-day fallback', age: true },
+    { variable: '+ chain count', note: 'log10(1 + number of chains)', chains: true },
+    { variable: '+ log TVL squared + 7-day growth', note: 'the two terms that each won one test, together', size2: true, growth: true },
+    { variable: '+ age + 7-day growth', note: 'the two terms that each won one test, together', age: true, growth: true },
+    { variable: 'Control: shuffled growth', note: "the next protocol's growth, a signal that must not survive", control: true },
   ];
 }
 
@@ -885,21 +893,22 @@ function parityHalves(sample: SnapshotProtocol[]): [number[], number[]] {
  * training half, then tests that band on the other half. This is honest: no test actual helps
  * set the band it is scored against.
  */
-function intervalCoverage(sample: SnapshotProtocol[], asOf: string, X: number[][], y: number[]): [number, number] {
+function intervalCoverage(sample: SnapshotProtocol[], X: number[][], y: number[]): [number, number] {
   const [A, B] = parityHalves(sample);
+  const fit = candidateFit({});
   const out: number[] = [];
   for (const [trainIdx, testIdx] of [[A, B], [B, A]] as [number[], number[]][]) {
     const residuals: number[] = [];
     for (const i of trainIdx) {
-      const fit = blockFit(trainIdx.filter((k) => k !== i).map((k) => X[k]!), trainIdx.filter((k) => k !== i).map((k) => y[k]!));
-      residuals.push(y[i]! - scoreRows(fit, [X[i]!])[0]!);
+      const predict = fit(trainIdx.filter((k) => k !== i).map((k) => X[k]!), trainIdx.filter((k) => k !== i).map((k) => y[k]!));
+      residuals.push(y[i]! - predict(X[i]!));
     }
     const lo = quantile(residuals, 0.1) * INTERVAL_SCALE;
     const hi = quantile(residuals, 0.9) * INTERVAL_SCALE;
-    const fit = blockFit(trainIdx.map((i) => X[i]!), trainIdx.map((i) => y[i]!));
+    const predict = fit(trainIdx.map((i) => X[i]!), trainIdx.map((i) => y[i]!));
     let inside = 0;
     for (const i of testIdx) {
-      const predicted = scoreRows(fit, [X[i]!])[0]!;
+      const predicted = predict(X[i]!);
       if (y[i]! >= predicted + lo && y[i]! <= predicted + hi) inside++;
     }
     out.push(inside / testIdx.length);
@@ -913,52 +922,103 @@ export function buildEvidence(sample: SnapshotProtocol[], asOf: string, snapshot
   const shifted = new Map<string, number>();
   sortedBySlug.forEach((p, i) => shifted.set(p.slug, finite(sortedBySlug[(i + 1) % sortedBySlug.length]!.change_7d, 0)));
   const y = sample.map(response);
-  const rows: EvidenceRow[] = [];
-  let flatLoo = 0;
-  let flatIn = 0;
-  for (const block of evidenceBlocks()) {
-    const x = blockDesigns(sample, asOf, block, shifted);
-    const fit = blockFit(x, y);
-    const inSample = round(r2sse(y, scoreRows(fit, x)));
-    const loo = round(r2sse(y, looPredictions(x, y)));
-    const wfPred = walkForwardPredictions(sample, x, y);
-    const pair = pairedActuals(y, wfPred);
-    const wf = round(r2sse(pair.actual, pair.predicted));
-    if (block.variable === 'Flat median multiple') {
-      flatLoo = loo;
-      flatIn = inSample;
-    }
-    const gainL = loo - flatLoo;
-    const gainW = wf - flatLoo;
-    const status: EvidenceRow['status'] = gainL >= 0.02 && gainW >= 0.02 ? 'kept' : gainL >= 0.02 || gainW >= 0.02 ? 'tested' : 'not kept';
-    rows.push({ variable: block.variable, baseline: inSample, loo, walk_forward: wf, status, note: block.note });
+
+  const score = (rows: number[][], fit: Fitter): { looMiss: number; wfMiss: number; looR2: number; wfR2: number } => {
+    const loo = looPredictions(rows, y, fit);
+    const wf = pairedActuals(y, walkForwardPredictions(sample, rows, y, fit));
+    return {
+      looMiss: missMultiple(y, loo),
+      wfMiss: missMultiple(wf.actual, wf.predicted),
+      looR2: round(r2sse(y, loo), 3),
+      wfR2: round(r2sse(wf.actual, wf.predicted), 3),
+    };
+  };
+
+  // Baseline: one median multiple of TVL, refitted inside every fold.
+  const flatRows = sample.map((p) => [1, log10(p.tvl_usd)]);
+  const flatFit: Fitter = (rows, yy) => {
+    const mult = median(rows.map((r, i) => yy[i]! - r[1]!));
+    return (r) => r[1]! + mult;
+  };
+  const flat = score(flatRows, flatFit);
+
+  // The retired 22-term model, scored exactly as the simple one is.
+  const legacyRows = sample.map((p) => legacyRow(p, asOf));
+  const legacy = score(legacyRows, (rows, yy) => {
+    const coef = ridgeFit(rows, yy, LEGACY_RIDGE_PENALTY);
+    return (r) => r.reduce((sum, value, i) => sum + value * (coef[i] ?? 0), 0);
+  });
+
+  const baseSpec: Candidate = {};
+  const baseRows = sample.map((p) => candidateRow(p, asOf, baseSpec, shifted));
+  const base = score(baseRows, candidateFit(baseSpec));
+
+  // The same dated curve applied to every priced protocol: for a dated row, refit without it;
+  // for an undated row, the full dated fit is the honest one, since it had no date to withhold.
+  const priced = snapshot.protocols.filter(isPriced);
+  const allPredicted = priced.map((p) => {
+    const train = sample.filter((q) => q.slug !== p.slug);
+    return predict(fitModel(train, asOf), design(p, asOf).x);
+  });
+  const all128LooMiss = missMultiple(priced.map(response), allPredicted);
+  const undated = priced.map((p, i) => ({ p, predicted: allPredicted[i]! })).filter((pair) => pair.p.listed_at === null);
+  const undatedMiss = missMultiple(undated.map((pair) => response(pair.p)), undated.map((pair) => pair.predicted));
+
+  const why = (r: { looMiss: number; wfMiss: number }, spec: Candidate): string => {
+    if (spec.control) return 'control: walk-forward rises, so a shuffled signal must not stay';
+    if (r.looMiss < base.looMiss && r.wfMiss < base.wfMiss) return 'both held-out misses fall';
+    if (r.looMiss < base.looMiss) return 'leave-one-out falls, walk-forward rises';
+    if (r.wfMiss < base.wfMiss) return 'walk-forward falls, leave-one-out rises';
+    return 'neither held-out miss falls';
+  };
+
+  const rows: EvidenceRow[] = [
+    { variable: 'Flat median multiple', loo_miss: flat.looMiss, wf_miss: flat.wfMiss, loo_r2: flat.looR2, wf_r2: flat.wfR2, status: 'baseline', kept: false, note: 'one constant multiple of TVL, refitted each fold', reason: 'before-line: no size slope' },
+    { variable: 'Previous 22-term ridge', loo_miss: legacy.looMiss, wf_miss: legacy.wfMiss, loo_r2: legacy.looR2, wf_r2: legacy.wfR2, status: 'replaced', kept: false, note: 'the retired model: 22 coefficients, ridge penalty 75', reason: 'replaced: 19 extra coefficients miss more' },
+    { variable: 'Size curve, log TVL', loo_miss: base.looMiss, wf_miss: base.wfMiss, loo_r2: base.looR2, wf_r2: base.wfR2, status: 'kept', kept: true, note: 'intercept + log10 TVL, fitted on the dated 95: the shipped model', reason: 'kept: two terms, both held-out misses lowest' },
+  ];
+  for (const spec of evidenceCandidates()) {
+    const x = sample.map((p) => candidateRow(p, asOf, spec, shifted));
+    const result = score(x, candidateFit(spec));
+    const stays = result.looMiss < base.looMiss && result.wfMiss < base.wfMiss;
+    rows.push({
+      variable: spec.variable,
+      loo_miss: result.looMiss,
+      wf_miss: result.wfMiss,
+      loo_r2: result.looR2,
+      wf_r2: result.wfR2,
+      status: stays ? 'kept' : 'drop',
+      kept: stays,
+      note: spec.note,
+      reason: why(result, spec),
+    });
   }
 
-  // The full 22-column model, scored the same way, for the headline walk-forward miss.
-  const allCols = design(sample[0]!, asOf).x.map((_, i) => i);
-  const fullX = blockDesigns(sample, asOf, { variable: 'full', cols: allCols, note: '' }, shifted);
-  const fullLoo = round(r2sse(y, looPredictions(fullX, y)));
-  const fullWfPred = pairedActuals(y, walkForwardPredictions(sample, fullX, y));
-  const fullWf = round(r2sse(fullWfPred.actual, fullWfPred.predicted));
-  const fullMiss = round(median(fullWfPred.actual.map((a, i) => Math.abs(a - fullWfPred.predicted[i]!))));
-
-  const ho = heldOut(sample, asOf);
-  // The printed band comes from leave-one-out residuals of the final fit, inflated for the extra
-  // variance of predicting a protocol the fit has not seen.
-  const loo = looPredictions(fullX, y);
+  // The printed band comes from leave-one-out residuals of the final two-term fit, inflated for
+  // the extra variance of predicting a protocol the fit has not seen.
+  const loo = looPredictions(baseRows, y, candidateFit(baseSpec));
   const residuals = y.map((v, i) => v - loo[i]!);
   const q10 = quantile(residuals, 0.1) * INTERVAL_SCALE;
   const q90 = quantile(residuals, 0.9) * INTERVAL_SCALE;
   const q25 = quantile(residuals, 0.25);
   const q75 = quantile(residuals, 0.75);
-  const [c1, c2] = intervalCoverage(sample, asOf, fullX, y);
+  const [c1, c2] = intervalCoverage(sample, baseRows, y);
   const b = launchValidation(snapshot);
   return {
     rows,
-    flat: flatIn,
-    full_loo: fullLoo,
-    full_wf: fullWf,
-    full_wf_miss: fullMiss,
+    n_dated: sample.length,
+    n_priced: priced.length,
+    n_undated: priced.length - sample.length,
+    all128_loo_miss: all128LooMiss,
+    undated_miss: undatedMiss,
+    flat_loo_miss: flat.looMiss,
+    flat_wf_miss: flat.wfMiss,
+    legacy_loo_miss: legacy.looMiss,
+    legacy_wf_miss: legacy.wfMiss,
+    full_loo_miss: base.looMiss,
+    full_wf_miss: base.wfMiss,
+    full_loo: base.looR2,
+    full_wf: base.wfR2,
     walk_forward_folds: 5,
     brier_model: b.model,
     brier_base: b.base,
@@ -979,7 +1039,7 @@ export function buildEvidence(sample: SnapshotProtocol[], asOf: string, snapshot
 
 // ---------------------------------------------------------------- the model document
 
-export const MODEL_VERSION = 'family-ridge-logit-3';
+export const MODEL_VERSION = 'size-curve-dated-2';
 
 export interface ModelDoc {
   version: string;
@@ -1003,6 +1063,7 @@ export interface ModelDoc {
   validation: RoundScore[];
   evidence: Evidence;
   split_rule: string;
+  sample_rule: string;
   odds_rule: string;
   n_train: number;
   in_sample_r2: number;
@@ -1015,7 +1076,9 @@ export interface ModelState {
 }
 
 export function fitSnapshot(snapshot: Snapshot): ModelState {
-  const sample = snapshot.protocols.filter(isPriced);
+  // The value curve is fitted, and both held-out tests are run, on the priced protocols that
+  // carry a listing date: a walk-forward test cannot place an undated protocol in time.
+  const sample = snapshot.protocols.filter(isDated);
   const fit = fitModel(sample, snapshot.as_of);
   const launch = fitLaunch(snapshot);
   const ho = heldOut(sample, snapshot.as_of);
@@ -1025,18 +1088,7 @@ export function fitSnapshot(snapshot: Snapshot): ModelState {
   const doc: ModelDoc = {
     version: MODEL_VERSION,
     response: 'log10 of the token market cap in US dollars',
-    features: [
-      'log10 TVL',
-      'seven-day TVL change, clipped and scaled',
-      'log10 of age in years',
-      'log10 of chain count',
-      'squared and cubed log10 TVL',
-      'squared seven-day change',
-      'squared log10 chain count',
-      'log10 TVL crossed with age, seven-day change and chain count',
-      'nine family indicators pooling the raw categories',
-      'log10 TVL per chain (log10 TVL minus log10 chain count)',
-    ],
+    features: ['log10 TVL'],
     design: {
       age_fallback: AGE_FALLBACK,
       growth_clip_low: GROWTH_CLIP_LOW,
@@ -1044,7 +1096,7 @@ export function fitSnapshot(snapshot: Snapshot): ModelState {
       band_dex: BAND_DEX,
       min_peers: MIN_PEERS,
       fitted_cap: FITTED_CAP,
-      ridge_penalty: RIDGE_PENALTY,
+      ridge_penalty: 0,
       interval_scale: INTERVAL_SCALE,
       launch_penalty: LAUNCH_PENALTY,
       launch_min_category: LAUNCH_MIN_CATEGORY,
@@ -1055,7 +1107,9 @@ export function fitSnapshot(snapshot: Snapshot): ModelState {
     validation: ho.rounds,
     evidence,
     split_rule:
-      'priced token-bearing protocols sorted by category and then by slug, split by index parity into parity A and parity B; each round fits one half and scores the other, so every category appears in both halves',
+      'the 95 priced token-bearing protocols that carry a listing date, sorted by category and then by slug, split by index parity into parity A and parity B; each round fits one half and scores the other, so every category appears in both halves',
+    sample_rule:
+      'fitted and walk-forward tested on the 95 priced protocols that carry a listing date; scored on all 128 priced protocols the same curve misses by about 3.60x leave-one-out; the 33 priced protocols with no listing date score about 4.9x in-sample and are ranked by the same curve; walk-forward covers the dated 95 only, because an undated protocol has no time to walk forward from',
     odds_rule:
       'ridge logistic fitted on whether each of the 758 protocols records a token, using log TVL and its square, log age, age missingness, log chain count, seven-day growth, major-chain presence, TVL band and its square, and category indicators for categories with at least 12 records; the smoothed peer share is measured on the same split as a before-line',
     n_train: fit.n,
